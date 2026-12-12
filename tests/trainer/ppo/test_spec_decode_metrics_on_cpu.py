@@ -52,3 +52,5 @@ def test_spec_decode_metrics_drop_padded_placeholders():
 
     assert metrics["rollout/spec_accept_rate"] == 1.0
     assert metrics["rollout/spec_accept_length"] == 4.0
+    assert metrics["rollout/spec_draft_tokens"] == 3
+    assert metrics["rollout/spec_accepted_tokens"] == 3

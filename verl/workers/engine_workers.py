@@ -860,8 +860,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
             )
 
+        sync_options = {}
+        if (
+            self.config.actor.strategy == "fsdp_turbo"
+            and self.config.rollout.name == "vllm"
+            and self.config.model.mtp.enable
+            and self.config.model.mtp.enable_rollout
+            and peft_config is None
+        ):
+            sync_options["verify_mtp_weights"] = True
         await self.rollout.update_weights(
-            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
+            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps, **sync_options
         )
 
         log_gpu_memory_usage("After update_weights", logger=logger)

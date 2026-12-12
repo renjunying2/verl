@@ -8,7 +8,7 @@ Last updated: 08/11/2026
 
 Currently, RL training can be performed on mimo-7B-RL, Qwen-next, and Deepseek series models based on the MTP architecture. The support rules for training and inference engines are as follows:
 
-- **Training Engine**: Only supports the `Megatron-Bridge + megatron` combination; other training engines are not compatible at this time;
+- **Training engines** include Megatron-Bridge with Megatron for the models above and FSDPTurbo for dense Qwen3.5 GRPO actors.
 
 - **Inference Engine**: Compatible with all engines, but the model must be in the corresponding engine's compatibility list;
 
@@ -32,6 +32,24 @@ The MTP training process can be flexibly controlled through the following config
 | Full-Parameter MTP Training | `enable=True`<br>`enable_train=True`<br>`mtp_loss_scaling_factor=0.1`                                                                                                                                                                                                                              | MTP Loss will apply to all model parameters                            |
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
+
+### Qwen3.5-2B with FSDPTurbo
+
+Use a FSDPTurbo checkout containing the `qwen3_5_mtp` adapter and a checkpoint with native `mtp.*` weights.
+The packed actor path uses `use_remove_padding=True`, sequence parallel size 1 and `use_fused_kernels=False`.
+Pass these overrides to the Qwen3.5-2B FSDPTurbo GRPO example to train the auxiliary head and enable vLLM speculative decoding.
+
+```shell
+SP_SIZE=1 bash tests/special_npu/run_qwen3_5_2b_fsdp_turbo.sh \
+    actor_rollout_ref.model.mtp.enable=True \
+    actor_rollout_ref.model.mtp.enable_train=True \
+    actor_rollout_ref.model.mtp.enable_rollout=True \
+    actor_rollout_ref.model.mtp.method=mtp \
+    actor_rollout_ref.model.mtp.num_speculative_tokens=1
+```
+
+`enable_train` controls the auxiliary loss independently of `enable_rollout`.
+For the first prediction depth, the trainer logs the unscaled mean cross-entropy as `actor/mtp/loss_1` and the global valid target count as `actor/mtp/valid_tokens_1`. With per-request speculative decoding metrics enabled, `rollout/spec_draft_tokens` and `rollout/spec_accepted_tokens` count proposed and accepted tokens across the rollout batch.
 
 ## 3. Experimental Results
 

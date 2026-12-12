@@ -218,7 +218,16 @@ class vLLMColocateWorkerExtension:
     def _use_mtp_drafter_weight_sync(self):
         """Return whether the vLLM MTP drafter should receive actor weights."""
         spec = self.model_runner.vllm_config.speculative_config
-        return spec is not None and spec.method == "mtp" and self._get_drafter_model() is not None
+        if spec is None or spec.method != "mtp":
+            return False
+        if self._get_drafter_model() is not None:
+            return True
+        # With pipeline parallelism only the last stage hosts the drafter.
+        from vllm.distributed import get_pp_group
+
+        if get_pp_group().is_last_rank:
+            raise RuntimeError("MTP rollout is enabled but vLLM has no drafter model for weight sync")
+        return False
 
     def _iter_all_models(self):
         """Yield models that need weight updates.
@@ -245,7 +254,9 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
 
-    def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
+    def update_weights_from_ipc(
+        self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False, verify_mtp_weights: bool = False
+    ):
         """Update the weights of the rollout model."""
         if self.device is None:
             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
@@ -299,6 +310,21 @@ class vLLMColocateWorkerExtension:
 
             pin_memory = is_pin_memory_available()
 
+        pending_weights = None
+        if verify_mtp_weights and not is_quantized_model(self.model_runner.vllm_config):
+            pending_weights = {}
+            for model in self._iter_all_models():
+                names = set(dict(model.named_parameters()))
+                # vLLM-Ascend repacks conv1d.weight into this kernel layout during post-processing.
+                pending_weights[model] = {
+                    name
+                    for name in names
+                    if not (
+                        name.endswith(".conv1d.ascend_conv1d_weight")
+                        and name.removesuffix("ascend_conv1d_weight") + "weight" in names
+                    )
+                }
+
         def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
             if lora_weights is not None:
                 # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
@@ -327,9 +353,13 @@ class vLLMColocateWorkerExtension:
                 weights,
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
+                pending_weights=pending_weights,
             )
 
         receiver.receive_weights(on_bucket_received=on_bucket_received)
+        for model, missing in (pending_weights or {}).items():
+            if missing:
+                raise RuntimeError(f"Incomplete MTP weight sync for {type(model).__name__}: {sorted(missing)}")
 
         # =========================== step 3: process weights after loading ===========================
         if peft_config and base_sync_done:
@@ -362,6 +392,7 @@ class vLLMColocateWorkerExtension:
         weights: list[tuple[str, torch.Tensor]],
         peft_config: dict,
         base_sync_done: bool,
+        pending_weights: dict | None = None,
     ):
         if peft_config and base_sync_done:
             # The caller already copied these out of the receiver's reused IPC bucket buffer (#6454).
@@ -396,7 +427,9 @@ class vLLMColocateWorkerExtension:
                     for model in self._iter_all_models():
                         model_updates = drop_tied_alias_updates(model, param_updates)
                         if peft_config is None:
-                            model.load_weights(model_updates)
+                            loaded = model.load_weights(model_updates)
+                            if pending_weights is not None:
+                                pending_weights[model].difference_update(loaded)
                         else:
                             names = {n for n, _ in model.named_parameters(remove_duplicate=False)}
                             names.update(n for n, _ in model.named_buffers())

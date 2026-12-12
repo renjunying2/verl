@@ -18,6 +18,7 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
 import torch
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -299,3 +300,39 @@ def test_vllm_update_weights_syncs_buffers_to_mtp_drafter():
     expected = torch.tensor([5, 6, 7, 8], dtype=torch.float32)
     torch.testing.assert_close(main_model.model.layers[0].e_score_correction_bias, expected)
     torch.testing.assert_close(drafter_model.model.layers[0].e_score_correction_bias, expected)
+
+
+@pytest.mark.parametrize("omit", ["source", "drafter", None])
+def test_mtp_sync_checks_source_and_drafter_after_final_bucket(monkeypatch, omit):
+    target, drafter = _ToyModel(), _ToyModel()
+    name = "model.layers.0.linear.weight"
+    conv = target.model.layers[0].conv1d = torch.nn.Linear(4, 4, bias=False)
+    conv.register_parameter("ascend_conv1d_weight", torch.nn.Parameter(torch.empty_like(conv.weight)))
+    source = "model.layers.0.conv1d.weight"
+    target.load_weights = lambda weights: {key for key, _ in weights}
+    drafter.load_weights = lambda weights: {key for key, _ in weights if key == name and omit != "drafter"}
+    spec = types.SimpleNamespace(method="mtp", draft_model_config=object())
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(target, speculative_config=spec)
+    worker.model_runner.drafter = types.SimpleNamespace(model=drafter)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "test")
+
+    def receive_weights(on_bucket_received):
+        on_bucket_received([(name, torch.ones(4, 4))], False)
+        on_bucket_received([] if omit == "source" else [(source, torch.ones(4, 4))], True)
+
+    monkeypatch.setattr(
+        _vllm_rollout_utils,
+        "BucketedWeightReceiver",
+        lambda **kwargs: types.SimpleNamespace(receive_weights=receive_weights),
+    )
+    if omit:
+        with pytest.raises(RuntimeError, match=f"Incomplete MTP weight sync.*{source if omit == 'source' else name}"):
+            worker.update_weights_from_ipc(verify_mtp_weights=True)
+    else:
+        worker.model_runner.vllm_config.model_config = object()
+        loader = types.ModuleType("vllm.model_executor.model_loader.utils")
+        loader.process_weights_after_loading = lambda *args: None
+        monkeypatch.setitem(sys.modules, loader.__name__, loader)
+        worker.update_weights_from_ipc(verify_mtp_weights=True)

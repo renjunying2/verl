@@ -539,22 +539,27 @@ def qwen3_5_base_forward(
     pixel_values_videos: Optional[torch.FloatTensor] = None,
     image_grid_thw: Optional[torch.LongTensor] = None,
     video_grid_thw: Optional[torch.LongTensor] = None,
+    return_mtp_embeddings: bool = False,
     **kwargs,
 ):
     input_kwargs = _get_input_embeds(
         self, input_ids, attention_mask, pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw
     )  # avoid lora module having multiple keyword arguments
     kwargs.update(input_kwargs)
-    return self.language_model(
+    output = self.language_model(
         input_ids=None,
         **kwargs,
     )
+    if return_mtp_embeddings:
+        output["mtp_embeddings"] = input_kwargs["inputs_embeds"]
+    return output
 
 
 @dataclass
 class Qwen3_5CausalLMOutputForPPO(Qwen3_5CausalLMOutputWithPast):
     log_probs: Optional[torch.FloatTensor] = None
     entropy: Optional[torch.FloatTensor] = None
+    mtp_loss_sums: Optional[torch.Tensor] = None
 
 
 def forward_with_normal_backend(
@@ -564,18 +569,29 @@ def forward_with_normal_backend(
     temperature: float = 1.0,
     cu_seqlens: Optional[torch.LongTensor] = None,
     cu_seqlens_cpu: Optional[torch.LongTensor] = None,
+    mtp_targets: Optional[torch.Tensor] = None,
+    mtp_lengths: Optional[list[int]] = None,
+    detach_mtp_encoder: bool = False,
     **kwargs,
 ) -> "Qwen3_5CausalLMOutputForPPO":
     if cu_seqlens is not None:
         kwargs["cu_seqlens"] = cu_seqlens
     if cu_seqlens_cpu is not None:
         kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
+    if mtp_targets is not None:
+        kwargs["return_mtp_embeddings"] = True
     outputs = self.model(input_ids, **kwargs)
     hidden_states = outputs[0]
     logits = self.lm_head(hidden_states)
+    mtp_loss_sums = None
+    if mtp_targets is not None:
+        mtp_loss_sums = self.compute_mtp_loss_sums(
+            hidden_states, outputs.mtp_embeddings, kwargs["position_ids"], mtp_lengths, mtp_targets, detach_mtp_encoder
+        )
     return Qwen3_5CausalLMOutputForPPO(
         logits=logits,
         hidden_states=outputs.hidden_states,
+        mtp_loss_sums=mtp_loss_sums,
     )
 
 

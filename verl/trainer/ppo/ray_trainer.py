@@ -179,6 +179,8 @@ def compute_spec_decode_metrics(
 
     n = len(drafts)
     return {
+        "rollout/spec_draft_tokens": int(sum(drafts)),
+        "rollout/spec_accepted_tokens": int(sum(accepts)),
         "rollout/spec_accept_rate": float(sum(per_sample_accept_rate) / n),
         "rollout/spec_accept_length": float(sum(per_sample_accept_length) / n),
     }

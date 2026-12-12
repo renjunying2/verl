@@ -59,6 +59,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
     replace_lora_wrapper,
 )
+from verl.utils.metric import Metric
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
 from verl.utils.seqlen_balancing import ceildiv
@@ -255,8 +256,13 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self):
+    def _load_language_model(self, **kwargs):
         from verl.utils.model import get_hf_auto_model_class
+
+        auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+        return auto_class.from_pretrained(**kwargs)
+
+    def _build_module(self):
         from verl.utils.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
@@ -275,9 +281,7 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
+                module = self._load_language_model(
                     pretrained_model_name_or_path=self.model_config.local_path,
                     torch_dtype=torch_dtype,
                     config=self.model_config.hf_config,
@@ -1572,6 +1576,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # actually, we should avoid assigning like this...
         micro_batch = micro_batch.to(get_device_id())
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
+        train_mtp = not forward_only and "mtp_targets" in micro_batch
+        if train_mtp:
+            model_inputs.update(
+                mtp_targets=micro_batch["mtp_targets"].values(),
+                mtp_lengths=micro_batch["input_ids"].offsets().diff().tolist(),
+                detach_mtp_encoder=self.model_config.mtp.detach_encoder,
+            )
 
         # Honor mixed_precision.param_dtype resolved during FSDP setup. When dtype is fp32,
         # autocast is a no-op at best and a footgun at worst, so skip it entirely.
@@ -1597,6 +1608,19 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 loss, metrics = loss_function(
                     model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
                 )
+                if train_mtp:
+                    sums = raw_output.mtp_loss_sums
+                    counts = tu.get_non_tensor_data(micro_batch, "mtp_global_counts", default=None)
+                    if sums is None or sums.ndim != 1 or sums.numel() != len(counts):
+                        raise ValueError("Model must return one MTP loss sum per configured target offset")
+                    dp_size = self.get_data_parallel_size()
+                    means = sums.float() * dp_size / sums.new_tensor(counts, dtype=torch.float32).clamp_min(1)
+                    auxiliary = torch.dot(means, means.new_tensor(self.mtp_loss_weights))
+                    loss = loss + self.model_config.mtp.mtp_loss_scaling_factor * auxiliary
+                    local_counts = (model_inputs["mtp_targets"] != -100).sum(0)
+                    for depth, mean in enumerate(means.detach(), start=1):
+                        metrics[f"mtp/loss_{depth}"] = Metric("sum", mean)
+                        metrics[f"mtp/valid_tokens_{depth}"] = Metric("sum", local_counts[depth - 1] * dp_size)
             else:
                 assert forward_only, "forward_only must be True when loss_function is None"
                 loss = torch.tensor(1.0, device=device_name)

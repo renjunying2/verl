@@ -395,6 +395,8 @@ class vLLMHttpServer:
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            if hasattr(AsyncEngineArgs, "per_request_spec_decode_metrics"):
+                args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
@@ -814,11 +816,17 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            sequence_stats = getattr(final_res.outputs[0], "spec_decode_metrics", None)
             spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
+            if sequence_stats is not None:
+                stats = sequence_stats.to_dict()
+                extra_fields["spec_num_draft_tokens"] = stats["num_draft_tokens"]
+                extra_fields["spec_num_accepted_tokens"] = stats["num_accepted_draft_tokens"]
+                extra_fields["spec_num_verify_steps"] = stats["num_spec_steps"]
+            elif spec_decode_stats is None:
                 if not self._warned_missing_spec_decode_stats:
                     logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
+                        "vLLM did not report speculative decoding metrics for the completed request; "
                         "speculative decoding acceptance metrics will be skipped."
                     )
                     self._warned_missing_spec_decode_stats = True

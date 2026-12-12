@@ -12,14 +12,87 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from contextlib import contextmanager
+from dataclasses import replace
 
 import torch
 
+from verl.utils import tensordict_utils as tu
 from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+logger = logging.getLogger(__name__)
+
+
+def _mtp_fsdp_plan(module, plan):
+    """Keep shared parameters in a common FSDP unit when adding the actor's MTP units."""
+    from fsdp_turbo.utils.str_match import module_name_match
+
+    patterns = dict(plan.apply_modules or {})
+    prefetch = None if plan.prefetch_modules is None else list(plan.prefetch_modules)
+    for name in module.mtp_module_names:
+        if name not in patterns:
+            patterns[name] = {}
+            if prefetch is not None:
+                prefetch.append(name)
+
+    owners = {}
+    for name, param in module.named_parameters(remove_duplicate=False):
+        owners.setdefault(id(param), []).append(name)
+    shared = [names for names in owners.values() if len(names) > 1]
+    if not shared:
+        return replace(plan, apply_modules=patterns, prefetch_modules=prefetch)
+    units = {}
+    for name, _ in module.named_modules():
+        # A child owning only one alias would replace it with a separate DTensor.
+        prefix = name + "."
+        if any(0 < sum(key.startswith(prefix) for key in aliases) < len(aliases) for aliases in shared):
+            continue
+        for pattern, options in patterns.items():
+            if module_name_match(pattern, name):
+                units.setdefault(name, {}).update(options)
+    if prefetch is not None:
+        prefetch = list(
+            dict.fromkeys(name for pattern in prefetch for name in units if module_name_match(pattern, name))
+        )
+    return replace(plan, apply_modules=units, prefetch_modules=prefetch)
+
+
+def _packed_mtp_targets(data, offsets, ignored_ids):
+    """Align response supervision to each prediction depth before micro-batch splitting."""
+    inputs, masks = data["input_ids"], data["loss_mask"]
+    response_lengths = None
+    if not masks.is_nested:
+        attention = data.get("attention_mask")
+        if attention is not None and not attention.is_nested:
+            response_lengths = attention[:, -masks.size(1) :].sum(-1).tolist()
+        elif "responses" in data and data["responses"].is_nested:
+            response_lengths = data["responses"].offsets().diff().tolist()
+        elif "prompts" in data and data["prompts"].is_nested:
+            response_lengths = (inputs.offsets().diff() - data["prompts"].offsets().diff()).tolist()
+        else:
+            raise ValueError("Padded response masks require true response lengths for MTP")
+
+    rows = []
+    for i, (tokens, mask) in enumerate(zip(inputs.unbind(), masks.unbind(), strict=True)):
+        if response_lengths is not None:
+            mask = mask[: response_lengths[i]]
+        if mask.numel() > tokens.numel():
+            raise ValueError("MTP response length exceeds the sample length")
+        labels = torch.full_like(tokens, -100)
+        if mask.numel():
+            response = tokens[-mask.numel() :]
+            labels[-mask.numel() :] = response.masked_fill(~mask.bool(), -100)
+        for token_id in ignored_ids:
+            labels.masked_fill_(tokens == token_id, -100)
+        row = tokens.new_full((tokens.numel(), len(offsets)), -100)
+        for depth, shift in enumerate(offsets):
+            row[:-shift, depth] = labels[shift:]
+        rows.append(row)
+    return torch.nested.nested_tensor_from_jagged(torch.cat(rows), offsets=inputs.offsets())
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -39,6 +112,74 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_ulysses_enabled():
             self._process_ulysses_config()
 
+    def _load_language_model(self, **kwargs):
+        mtp = self.model_config.mtp
+        if not mtp.enable:
+            return super()._load_language_model(**kwargs)
+
+        from fsdp_turbo.models.utils import get_model_by_name
+
+        arch = self.model_config.hf_config.model_type
+        cls = get_model_by_name(f"{arch}_mtp") or get_model_by_name(arch)
+        names = getattr(cls, "mtp_module_names", ())
+        if not names:
+            raise ValueError(f"{arch} has no registered FSDPTurbo MTP adapter with mtp_module_names")
+        if mtp.enable_train and (
+            self.use_ulysses_sp or not self.use_remove_padding or self.model_config.use_fused_kernels
+        ):
+            raise ValueError("FSDPTurbo MTP training requires packed inputs, SP=1 and the normal PPO forward")
+        module, info = cls.from_pretrained(**kwargs, output_loading_info=True)
+        self.mtp_target_offsets = tuple(module.mtp_target_offsets)
+        if not self.mtp_target_offsets or any(offset <= 0 for offset in self.mtp_target_offsets):
+            raise ValueError(f"{arch} must declare positive MTP prediction offsets")
+        depth = len(self.mtp_target_offsets)
+        self.mtp_loss_weights = tuple(getattr(module, "mtp_loss_weights", (1 / depth,) * depth))
+        if len(self.mtp_loss_weights) != depth:
+            raise ValueError(f"{arch} must declare one loss weight per MTP prediction depth")
+        self.mtp_ignored_ids = tuple(getattr(module, "mtp_ignored_token_ids", ()))
+        for name in names:
+            child = module.get_submodule(name)
+            if not any(True for _ in child.parameters()):
+                raise ValueError(f"MTP module {name} has no checkpoint parameters")
+            missing = [k for k in info["missing_keys"] if k.startswith(name + ".")]
+            unexpected = [k for k in info["unexpected_keys"] if k.startswith(name + ".")]
+            if missing or unexpected:
+                raise ValueError(f"Invalid {arch} MTP checkpoint: missing={missing}, unexpected={unexpected}")
+        if not mtp.enable_train:
+            prefixes = tuple(name + "." for name in names)
+            shared_with_backbone = {
+                id(param)
+                for key, param in module.named_parameters(remove_duplicate=False)
+                if not key.startswith(prefixes)
+            }
+            for name in names:
+                for param in module.get_submodule(name).parameters():
+                    if id(param) not in shared_with_backbone:
+                        param.requires_grad_(False)
+        if self.rank == 0:
+            logger.info("Loaded %s MTP modules %s with target offsets %s", arch, names, self.mtp_target_offsets)
+        return module
+
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        if forward_only or not (self.model_config.mtp.enable and self.model_config.mtp.enable_train):
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        data = data.copy()
+        targets = _packed_mtp_targets(data, self.mtp_target_offsets, self.mtp_ignored_ids)
+        counts = (targets.values() != -100).sum(0).to(self.device_mesh.device_type)
+        torch.distributed.all_reduce(counts, group=self.get_data_parallel_group())
+        global_counts = tuple(counts.tolist())
+        if any(global_counts):
+            data["mtp_targets"] = targets
+            tu.assign_non_tensor(data, mtp_global_counts=global_counts)
+        output = super().forward_backward_batch(data, loss_function, forward_only)
+        if not any(global_counts):
+            from verl.utils.metric import Metric
+
+            for depth in range(1, len(global_counts) + 1):
+                output["metrics"][f"mtp/loss_{depth}"] = Metric("sum", 0)
+                output["metrics"][f"mtp/valid_tokens_{depth}"] = Metric("sum", 0)
+        return output
+
     def _build_module(self):
         # Do not let verl's Qwen VLM monkey patch slice the text model before
         # FSDP-Turbo's post-fusion model patch does the CP split.
@@ -53,7 +194,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         full_state = module.state_dict()
-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        config = self.fsdp_turbo_config
+        if self.model_config.mtp.enable:
+            plan = _mtp_fsdp_plan(module, config.distributed.fsdp_plan)
+            config = replace(config, distributed=replace(config.distributed, fsdp_plan=plan))
+        module = FSDPTurbo(config, module).model
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
